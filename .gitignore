@@ -1,1 +1,6 @@
+.venv/
 .env
+stats.db
+.idea/
+__pycache__/
+*.pyc
