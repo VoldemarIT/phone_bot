@@ -1,0 +1,70 @@
+import aiosqlite
+from pathlib import Path
+
+DB_PATH = Path(__file__).parent / "stats.db"
+
+
+async def init_db():
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                user_id INTEGER PRIMARY KEY,
+                format_with_name INTEGER DEFAULT 0,
+                total_phones INTEGER DEFAULT 0,
+                total_messages INTEGER DEFAULT 0,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                last_active TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        await db.commit()
+
+
+async def get_user_pref(user_id: int) -> bool:
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT format_with_name FROM users WHERE user_id = ?", (user_id,)
+        ) as cur:
+            row = await cur.fetchone()
+            return bool(row[0]) if row else False
+
+
+async def set_user_pref(user_id: int, with_name: bool):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("""
+            INSERT INTO users (user_id, format_with_name) VALUES (?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET format_with_name = excluded.format_with_name
+        """, (user_id, int(with_name)))
+        await db.commit()
+
+
+async def increment_user_stats(user_id: int, phones: int):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("""
+            INSERT INTO users (user_id, total_phones, total_messages, last_active)
+            VALUES (?, ?, 1, CURRENT_TIMESTAMP)
+            ON CONFLICT(user_id) DO UPDATE SET
+                total_phones = total_phones + ?,
+                total_messages = total_messages + 1,
+                last_active = CURRENT_TIMESTAMP
+        """, (user_id, phones, phones))
+        await db.commit()
+
+
+async def get_user_stats(user_id: int) -> dict:
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT total_phones, total_messages FROM users WHERE user_id = ?",
+            (user_id,),
+        ) as cur:
+            row = await cur.fetchone()
+            return {"phones": row[0], "messages": row[1]} if row else {"phones": 0, "messages": 0}
+
+
+async def get_global_stats() -> dict:
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("""
+            SELECT COUNT(*), COALESCE(SUM(total_phones), 0), COALESCE(SUM(total_messages), 0)
+            FROM users
+        """) as cur:
+            row = await cur.fetchone()
+            return {"users": row[0], "phones": row[1], "messages": row[2]}
