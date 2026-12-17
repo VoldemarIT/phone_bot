@@ -3,7 +3,8 @@ import os
 import threading
 
 from flask import Flask
-from bot import dp, bot  # импортируем готовые объекты из bot.py
+from bot import dp, bot, set_bot_commands
+from db import init_db
 
 app = Flask(__name__)
 
@@ -15,14 +16,15 @@ def health():
 
 
 def run_bot():
-    """Запускает polling в отдельном потоке со своим event loop."""
-    asyncio.run(dp.start_polling(bot))
+    async def startup():
+        await init_db()
+        await set_bot_commands(bot)
+        await dp.start_polling(bot)
+
+    asyncio.run(startup())
 
 
 if __name__ == '__main__':
-    # 1. Бот — в фоновом потоке
     threading.Thread(target=run_bot, daemon=True).start()
-
-    # 2. Flask — в главном потоке, слушает $PORT
     port = int(os.environ.get('PORT', 5000))
     app.run(host='0.0.0.0', port=port)
