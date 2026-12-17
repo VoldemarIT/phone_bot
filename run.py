@@ -19,7 +19,7 @@ def run_bot():
     async def startup():
         await init_db()
         await set_bot_commands(bot)
-        await dp.start_polling(bot)
+        await dp.start_polling(bot, handle_signals=False)  # <-- вот это
 
     asyncio.run(startup())
 
