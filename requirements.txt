@@ -3,3 +3,4 @@ aiosqlite
 python-dotenv
 flask
 phonenumbers
+pillow
