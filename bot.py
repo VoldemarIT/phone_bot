@@ -56,6 +56,10 @@ def normalize_phone(raw: str) -> str | None:
             return _format_ru(digits)
         return f'+{digits[0]} ({digits[1:4]}) {digits[4:7]}-{digits[7:9]}-{digits[9:11]}'
     if 12 <= n <= 15:
+        # Отсеиваем «кривые» российские номера с 4-значным кодом: +7 (1234) ...
+        # Российский номер всегда 11 цифр: +7 XXX XXX-XX-XX
+        if digits[0] == '7':
+            return None
         return '+' + digits
     return None
 
