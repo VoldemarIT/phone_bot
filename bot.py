@@ -3,6 +3,7 @@
 
 Умеет:
   • формат на выбор: только номер / номер — название компании
+  • исключать «кривые» российские номера (+7 (1234)...) — переключается в меню
   • меню: формат / статистика / сброс
   • экспорт CSV
   • статистика личная + общая
@@ -26,6 +27,7 @@ from dotenv import load_dotenv
 
 from db import (
     init_db, get_user_pref, set_user_pref,
+    get_skip_bad_ru, set_skip_bad_ru,
     increment_user_stats, get_user_stats, get_global_stats,
 )
 
@@ -44,7 +46,7 @@ MAX_NAME_LENGTH = 60
 
 # ==== Нормализация ====
 
-def normalize_phone(raw: str) -> str | None:
+def normalize_phone(raw: str, skip_bad_ru: bool = True) -> str | None:
     digits = re.sub(r'\D', '', raw)
     n = len(digits)
     if n == 10:
@@ -56,9 +58,8 @@ def normalize_phone(raw: str) -> str | None:
             return _format_ru(digits)
         return f'+{digits[0]} ({digits[1:4]}) {digits[4:7]}-{digits[7:9]}-{digits[9:11]}'
     if 12 <= n <= 15:
-        # Отсеиваем «кривые» российские номера с 4-значным кодом: +7 (1234) ...
-        # Российский номер всегда 11 цифр: +7 XXX XXX-XX-XX
-        if digits[0] == '7':
+        # «Кривые» российские номера с 4-значным кодом: +7 (1234) ...
+        if digits[0] == '7' and skip_bad_ru:
             return None
         return '+' + digits
     return None
@@ -88,7 +89,7 @@ def _clean_name(s: str) -> str:
     return s
 
 
-def extract_phones_with_names(text: str) -> list[tuple[str, str]]:
+def extract_phones_with_names(text: str, skip_bad_ru: bool = True) -> list[tuple[str, str]]:
     result: list[tuple[str, str]] = []
     seen: set[str] = set()
     for line in text.splitlines():
@@ -100,7 +101,7 @@ def extract_phones_with_names(text: str) -> list[tuple[str, str]]:
             continue
         name = _clean_name(line[:matches[0].start()])
         for m in matches:
-            norm = normalize_phone(m.group(0))
+            norm = normalize_phone(m.group(0), skip_bad_ru=skip_bad_ru)
             if not norm or norm in seen:
                 continue
             seen.add(norm)
@@ -168,10 +169,12 @@ async def send_phones(message: Message, rows: list[tuple[str, str]], with_name: 
 
 # ==== Меню ====
 
-def _main_menu_kb(with_name: bool) -> InlineKeyboardMarkup:
+def _main_menu_kb(with_name: bool, skip_bad_ru: bool) -> InlineKeyboardMarkup:
     fmt_label = "с названием" if with_name else "только номер"
+    bad_label = "исключать" if skip_bad_ru else "не исключать"
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=f"📱 Формат: {fmt_label}", callback_data="menu:format")],
+        [InlineKeyboardButton(text=f"🚫 4-значный код: {bad_label}", callback_data="menu:badcode")],
         [
             InlineKeyboardButton(text="📊 Статистика", callback_data="menu:stats"),
             InlineKeyboardButton(text="🔄 Заново", callback_data="menu:restart"),
@@ -199,8 +202,10 @@ def _back_kb() -> InlineKeyboardMarkup:
 
 async def _main_menu_text(user_id: int) -> str:
     with_name = await get_user_pref(user_id)
+    skip_bad_ru = await get_skip_bad_ru(user_id)
     user = await get_user_stats(user_id)
     fmt = "с названием" if with_name else "только номер"
+    bad = "исключаю" if skip_bad_ru else "не исключаю"
     stats_line = (
         f"📊 Извлечено номеров: <b>{user['phones']}</b>"
         if user['phones'] else "📊 Пока ничего не извлёк"
@@ -209,6 +214,7 @@ async def _main_menu_text(user_id: int) -> str:
         "👋 Привет! Пришли текст с номерами (или .txt файл) — "
         "вытащу номера и пришлю каждый отдельным сообщением.\n\n"
         f"🎛 Формат: <b>{fmt}</b>\n"
+        f"🚫 4-значный код: <b>{bad}</b>\n"
         f"{stats_line}\n\n"
         "Выбери действие:"
     )
@@ -232,7 +238,9 @@ async def _stats_text(user_id: int) -> str:
 async def cmd_start(message: Message):
     text = await _main_menu_text(message.from_user.id)
     with_name = await get_user_pref(message.from_user.id)
-    await message.answer(text, parse_mode="HTML", reply_markup=_main_menu_kb(with_name))
+    skip_bad_ru = await get_skip_bad_ru(message.from_user.id)
+    await message.answer(text, parse_mode="HTML",
+                         reply_markup=_main_menu_kb(with_name, skip_bad_ru))
 
 
 @dp.message(Command("menu"))
@@ -244,7 +252,9 @@ async def cmd_menu(message: Message):
 async def cb_menu_main(cq: CallbackQuery):
     text = await _main_menu_text(cq.from_user.id)
     with_name = await get_user_pref(cq.from_user.id)
-    await _safe_edit(cq, text, parse_mode="HTML", reply_markup=_main_menu_kb(with_name))
+    skip_bad_ru = await get_skip_bad_ru(cq.from_user.id)
+    await _safe_edit(cq, text, parse_mode="HTML",
+                     reply_markup=_main_menu_kb(with_name, skip_bad_ru))
     await cq.answer()
 
 
@@ -254,6 +264,18 @@ async def cb_menu_format(cq: CallbackQuery):
     await _safe_edit(cq, "🎛 Выбери формат вывода номеров:",
                      reply_markup=_format_kb(with_name))
     await cq.answer()
+
+
+@dp.callback_query(F.data == "menu:badcode")
+async def cb_menu_badcode(cq: CallbackQuery):
+    with_name = await get_user_pref(cq.from_user.id)
+    skip_bad_ru = await get_skip_bad_ru(cq.from_user.id)
+    new_val = not skip_bad_ru
+    await set_skip_bad_ru(cq.from_user.id, new_val)
+    text = await _main_menu_text(cq.from_user.id)
+    await _safe_edit(cq, text, parse_mode="HTML",
+                     reply_markup=_main_menu_kb(with_name, new_val))
+    await cq.answer("Теперь исключаю" if new_val else "Теперь не исключаю")
 
 
 @dp.callback_query(F.data.startswith("fmt:"))
@@ -276,7 +298,9 @@ async def cb_menu_restart(cq: CallbackQuery, state: FSMContext):
     await state.clear()
     text = await _main_menu_text(cq.from_user.id)
     with_name = await get_user_pref(cq.from_user.id)
-    await _safe_edit(cq, text, parse_mode="HTML", reply_markup=_main_menu_kb(with_name))
+    skip_bad_ru = await get_skip_bad_ru(cq.from_user.id)
+    await _safe_edit(cq, text, parse_mode="HTML",
+                     reply_markup=_main_menu_kb(with_name, skip_bad_ru))
     await cq.answer("Начинаем заново")
 
 
@@ -302,6 +326,8 @@ async def cmd_help(message: Message):
         "и пришлю каждый отдельным сообщением.\n"
         "• Формат на выходе: <code>+7 (XXX) XXX-XX-XX</code>.\n"
         "• Могу добавлять название компании: <code>+7 (XXX) XXX-XX-XX — Название</code>.\n"
+        "• Можно исключать «кривые» российские номера с 4-значным кодом "
+        "(+7 (1234)...) — переключается в меню.\n"
         "• Экспорт всех номеров в CSV (кнопка после выдачи).\n"
         "• Дедупликация: одинаковые номера схлопываются.\n"
         "• Понимаю .txt в UTF-8 и Windows-1251.\n\n"
@@ -328,7 +354,9 @@ async def cb_csv(cq: CallbackQuery, state: FSMContext):
 # ==== Обработка ====
 
 async def process_text(message: Message, text: str, state: FSMContext):
-    rows = extract_phones_with_names(text)
+    with_name = await get_user_pref(message.from_user.id)
+    skip_bad_ru = await get_skip_bad_ru(message.from_user.id)
+    rows = extract_phones_with_names(text, skip_bad_ru=skip_bad_ru)
     if not rows:
         await message.answer("Номеров не нашёл.")
         return
@@ -339,7 +367,6 @@ async def process_text(message: Message, text: str, state: FSMContext):
         )
         return
 
-    with_name = await get_user_pref(message.from_user.id)
     await increment_user_stats(message.from_user.id, len(rows))
     await state.update_data(last_rows=rows)
     await send_phones(message, rows, with_name)
