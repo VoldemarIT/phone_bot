@@ -18,6 +18,7 @@ async def init_db():
                 user_id INTEGER PRIMARY KEY,
                 format_with_name INTEGER DEFAULT 0,
                 skip_bad_ru INTEGER DEFAULT 1,
+                filter_type TEXT DEFAULT 'all',
                 total_phones INTEGER DEFAULT 0,
                 total_messages INTEGER DEFAULT 0,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -25,6 +26,7 @@ async def init_db():
             )
         """)
         await _ensure_column(db, "users", "skip_bad_ru", "INTEGER DEFAULT 1")
+        await _ensure_column(db, "users", "filter_type", "TEXT DEFAULT 'all'")
         await db.commit()
 
 
@@ -63,6 +65,26 @@ async def set_skip_bad_ru(user_id: int, skip: bool):
             INSERT INTO users (user_id, skip_bad_ru) VALUES (?, ?)
             ON CONFLICT(user_id) DO UPDATE SET skip_bad_ru = excluded.skip_bad_ru
         """, (user_id, int(skip)))
+        await db.commit()
+
+
+async def get_filter_type(user_id: int) -> str:
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT filter_type FROM users WHERE user_id = ?", (user_id,)
+        ) as cur:
+            row = await cur.fetchone()
+            if not row or not row[0]:
+                return "all"
+            return row[0]
+
+
+async def set_filter_type(user_id: int, filter_type: str):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("""
+            INSERT INTO users (user_id, filter_type) VALUES (?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET filter_type = excluded.filter_type
+        """, (user_id, filter_type))
         await db.commit()
 
 
