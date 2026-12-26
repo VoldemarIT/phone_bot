@@ -4,3 +4,4 @@ python-dotenv
 flask
 phonenumbers
 pillow
+pytesseract
