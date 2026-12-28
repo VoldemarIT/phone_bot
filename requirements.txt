@@ -1,7 +1,5 @@
-aiogram>=3.13
+aiogram
 aiosqlite
 python-dotenv
 flask
 phonenumbers
-pillow
-pytesseract

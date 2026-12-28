@@ -1,13 +1,10 @@
 """
-Бот: извлекает номера телефонов из текста, .txt файлов и фото (OCR).
+Бот: извлекает номера телефонов из больших сообщений / .txt файлов.
 
 Умеет:
   • формат на выбор: только номер / номер — название компании
   • тип номера: все / только мобильные / только городские
   • исключать «кривые» российские номера (+7 (1234)...)
-  • OCR фото (визитки, скриншоты) через Tesseract:
-      – сначала шлёт весь распознанный текст,
-      – потом вытаскивает номера
   • меню: формат / статистика / сброс
   • экспорт CSV
   • статистика личная + общая
@@ -21,9 +18,6 @@ import re
 
 import phonenumbers
 from phonenumbers import PhoneNumberType
-
-import pytesseract
-from PIL import Image, ImageOps, ImageFilter
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.exceptions import TelegramRetryAfter
@@ -49,23 +43,11 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 if not BOT_TOKEN:
     raise SystemExit("Не задан BOT_TOKEN. Установи переменную окружения или .env файл.")
 
-# Путь к Tesseract. Если установлен в другое место — поправь.
-# Путь к Tesseract — только для Windows (локально).
-# На Linux (Render/Docker) Tesseract ставится через apt и находится в PATH,
-# поэтому путь задавать не нужно.
-import sys
-
-if sys.platform == "win32":
-    TESSERACT_CMD = os.getenv("TESSERACT_CMD", r"Z:\Games\Tesseract-OCR\tesseract.exe")
-    if os.path.exists(TESSERACT_CMD):
-        pytesseract.pytesseract.tesseract_cmd = TESSERACT_CMD
-
 PHONE_CANDIDATE = re.compile(r'\+?\d[\d \t\-()]{7,}\d')
 SEND_DELAY = 0.3
 MAX_FILE_SIZE = 10 * 1024 * 1024
 MAX_PHONES_PER_MESSAGE = 200
 MAX_NAME_LENGTH = 60
-MIN_IMAGE_SIDE = 200
 
 
 # ==== Нормализация ====
@@ -108,77 +90,6 @@ def get_phone_type(normalized: str) -> str:
     except phonenumbers.NumberParseException:
         return 'unknown'
 
-
-# ==== OCR ====
-
-def _preprocess_for_ocr(img: Image.Image) -> Image.Image:
-    """Готовит изображение для Tesseract: инверсия тёмного фона, увеличение, контраст."""
-    from PIL import ImageStat
-
-    img = ImageOps.exif_transpose(img)  # повернуть по EXIF
-    if img.mode != 'L':
-        img = img.convert('L')
-
-    # Тёмный фон (средняя яркость < 128) → инвертируем,
-    # чтобы получить тёмный текст на светлом фоне.
-    mean = ImageStat.Stat(img).mean[0]
-    if mean < 128:
-        img = ImageOps.invert(img)
-
-    w, h = img.size
-
-    # Увеличение: маленькие до 1000 px, средние (скриншоты ~1920) в 2x
-    if min(w, h) < 1000:
-        scale = 1000 / min(w, h)
-    elif max(w, h) < 2400:
-        scale = 2.0
-    else:
-        scale = 1.0
-
-    if scale > 1.0:
-        new_w, new_h = int(w * scale), int(h * scale)
-        if max(new_w, new_h) > 3800:
-            k = 3800 / max(new_w, new_h)
-            new_w, new_h = int(new_w * k), int(new_h * k)
-        img = img.resize((new_w, new_h), Image.LANCZOS)
-
-    img = ImageOps.autocontrast(img)
-    # MedianFilter убран — он размывает мелкий шрифт
-    return img
-
-
-def _fix_ocr_digits(text: str) -> str:
-    """Частые OCR-ошибки в цифрах."""
-    def fix_word(m: re.Match) -> str:
-        w = m.group(0)
-        if sum(c.isdigit() for c in w) < 5:
-            return w
-        return (w
-                .replace('O', '0').replace('o', '0')
-                .replace('I', '1').replace('l', '1')
-                .replace('S', '5').replace('s', '5')
-                .replace('B', '8')
-                .replace('З', '3').replace('О', '0')
-                )
-    return re.sub(r'\S+', fix_word, text)
-
-
-def ocr_image(img_bytes: bytes) -> str:
-    """OCR с whitelist цифр — точнее для номеров."""
-    img = Image.open(io.BytesIO(img_bytes))
-    img = _preprocess_for_ocr(img)
-    config = r'--psm 6 -c tessedit_char_whitelist=0123456789+-() '
-    text = pytesseract.image_to_string(img, lang='rus+eng', config=config)
-    return _fix_ocr_digits(text)
-
-
-def ocr_image_text(img_bytes: bytes) -> str:
-    """OCR без whitelist — распознаёт весь текст (буквы + цифры)."""
-    img = Image.open(io.BytesIO(img_bytes))
-    img = _preprocess_for_ocr(img)
-    config = r'--psm 6'
-    text = pytesseract.image_to_string(img, lang='rus+eng', config=config)
-    return _fix_ocr_digits(text)
 
 # ==== Парсинг названий ====
 
@@ -266,11 +177,11 @@ async def send_safe(message: Message, text: str):
         return await message.answer(text)
 
 
-async def send_long_text(message: Message, text: str, header: str = "📄 Распознанный текст"):
+async def send_long_text(message: Message, text: str, header: str = "📄 Текст"):
     """Отправляет длинный текст частями, экранируя HTML."""
     text = (text or "").strip()
     if not text:
-        await message.answer(f"{header}: пусто — текст не распознан.")
+        await message.answer(f"{header}: пусто.")
         return
 
     await message.answer(f"{header} ({len(text)} симв.):")
@@ -365,7 +276,7 @@ async def _main_menu_text(user_id: int) -> str:
         if user['phones'] else "📊 Пока ничего не извлёк"
     )
     return (
-        "👋 Привет! Пришли текст с номерами, .txt файл или фото (визитку, скриншот) — "
+        "👋 Привет! Пришли текст с номерами или .txt файл — "
         "вытащу номера и пришлю каждый отдельным сообщением.\n\n"
         f"🎛 Формат: <b>{fmt}</b>\n"
         f"☎️ Тип: <b>{flt}</b>\n"
@@ -506,9 +417,8 @@ async def cmd_format(message: Message):
 async def cmd_help(message: Message):
     await message.answer(
         "📖 <b>Что я умею</b>\n\n"
-        "• Пришли текст с номерами, .txt файл или <b>фото</b> (визитку, скриншот) — "
+        "• Пришли текст с номерами или .txt файл — "
         "вытащу все номера и пришлю каждый отдельным сообщением.\n"
-        "• На фото сначала пришлю <b>весь распознанный текст</b>, потом номера.\n"
         "• Формат на выходе: <code>+7 (XXX) XXX-XX-XX</code>.\n"
         "• Могу добавлять название компании: <code>+7 (XXX) XXX-XX-XX — Название</code>.\n"
         "• Могу фильтровать по типу: <b>только мобильные</b> или <b>только городские</b>.\n"
@@ -516,8 +426,6 @@ async def cmd_help(message: Message):
         "• Экспорт всех номеров в CSV (кнопка после выдачи).\n"
         "• Дедупликация: одинаковые номера схлопываются.\n"
         "• Понимаю .txt в UTF-8 и Windows-1251.\n\n"
-        "⚠️ <b>OCR</b>: распознавание фото работает лучше на чётких, "
-        "хорошо освещённых снимках. На размытых и рукописных — может ошибаться.\n\n"
         "<b>Команды:</b>\n"
         "/start — главное меню\n"
         "/format — формат вывода и фильтры\n"
@@ -561,64 +469,6 @@ async def process_text(message: Message, text: str, state: FSMContext):
     await send_phones(message, rows, with_name)
 
 
-async def _process_image_bytes(message: Message, img_bytes: bytes, state: FSMContext):
-    """OCR: сначала шлём весь текст, потом обрабатываем номера."""
-    try:
-        img = Image.open(io.BytesIO(img_bytes))
-        w, h = img.size
-    except Exception:
-        await message.answer("Не смог открыть изображение.")
-        return
-
-    if min(w, h) < MIN_IMAGE_SIDE:
-        await message.answer(
-            f"Фото слишком маленькое ({w}×{h}). Пришли картинку побольше — "
-            "хотя бы 200×200 px."
-        )
-        return
-
-    await message.answer("🖼 Распознаю текст на фото…")
-
-    # 1) Полный текст — без whitelist (буквы + цифры)
-    try:
-        text_full = await asyncio.to_thread(ocr_image_text, img_bytes)
-    except Exception as e:
-        await message.answer(f"Ошибка OCR: {e}")
-        return
-
-    await send_long_text(message, text_full, header="📄 Распознанный текст")
-
-    # 2) Номера — с whitelist цифр (точнее для телефонов)
-    try:
-        text_digits = await asyncio.to_thread(ocr_image, img_bytes)
-    except Exception:
-        text_digits = ""
-
-    # Фолбэк: если цифровой проход пустой — ищем номера в полном тексте
-    if not text_digits.strip():
-        text_digits = text_full
-
-    if not text_digits.strip():
-        await message.answer("Номеров на фото не нашёл.")
-        return
-
-    await process_text(message, text_digits, state)
-
-
-@dp.message(F.photo)
-async def handle_photo(message: Message, state: FSMContext):
-    photo = message.photo[-1]
-    if photo.file_size and photo.file_size > MAX_FILE_SIZE:
-        await message.answer("Фото слишком большое — не осилю.")
-        return
-
-    file_bytes = await bot.download(photo.file_id)
-    if file_bytes is None:
-        await message.answer("Не смог скачать фото.")
-        return
-    await _process_image_bytes(message, file_bytes.read(), state)
-
-
 @dp.message(F.text | F.caption)
 async def handle_text(message: Message, state: FSMContext):
     if message.text and message.text.startswith('/'):
@@ -641,17 +491,6 @@ async def handle_document(message: Message, state: FSMContext):
         return
 
     data = file_bytes.read()
-    mime = (doc.mime_type or "").lower()
-    filename = (doc.file_name or "").lower()
-
-    is_image = (
-        mime.startswith("image/")
-        or filename.endswith((".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tiff"))
-    )
-    if is_image:
-        await _process_image_bytes(message, data, state)
-        return
-
     text: str | None = None
     for enc in ('utf-8', 'cp1251'):
         try:
@@ -664,6 +503,14 @@ async def handle_document(message: Message, state: FSMContext):
         return
 
     await process_text(message, text, state)
+
+
+@dp.message(F.photo)
+async def handle_photo(message: Message):
+    await message.answer(
+        "📷 Фото пока не поддерживается — OCR убран. "
+        "Пришли текст или .txt файл с номерами."
+    )
 
 
 async def main():
