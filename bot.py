@@ -112,18 +112,38 @@ def get_phone_type(normalized: str) -> str:
 # ==== OCR ====
 
 def _preprocess_for_ocr(img: Image.Image) -> Image.Image:
-    """Готовит изображение для Tesseract: ч/б, контраст, увеличение."""
+    """Готовит изображение для Tesseract: инверсия тёмного фона, увеличение, контраст."""
+    from PIL import ImageStat
+
     img = ImageOps.exif_transpose(img)  # повернуть по EXIF
     if img.mode != 'L':
         img = img.convert('L')
 
+    # Тёмный фон (средняя яркость < 128) → инвертируем,
+    # чтобы получить тёмный текст на светлом фоне.
+    mean = ImageStat.Stat(img).mean[0]
+    if mean < 128:
+        img = ImageOps.invert(img)
+
     w, h = img.size
+
+    # Увеличение: маленькие до 1000 px, средние (скриншоты ~1920) в 2x
     if min(w, h) < 1000:
         scale = 1000 / min(w, h)
-        img = img.resize((int(w * scale), int(h * scale)), Image.LANCZOS)
+    elif max(w, h) < 2400:
+        scale = 2.0
+    else:
+        scale = 1.0
+
+    if scale > 1.0:
+        new_w, new_h = int(w * scale), int(h * scale)
+        if max(new_w, new_h) > 3800:
+            k = 3800 / max(new_w, new_h)
+            new_w, new_h = int(new_w * k), int(new_h * k)
+        img = img.resize((new_w, new_h), Image.LANCZOS)
 
     img = ImageOps.autocontrast(img)
-    img = img.filter(ImageFilter.MedianFilter(size=3))
+    # MedianFilter убран — он размывает мелкий шрифт
     return img
 
 
@@ -156,9 +176,9 @@ def ocr_image_text(img_bytes: bytes) -> str:
     """OCR без whitelist — распознаёт весь текст (буквы + цифры)."""
     img = Image.open(io.BytesIO(img_bytes))
     img = _preprocess_for_ocr(img)
-    text = pytesseract.image_to_string(img, lang='rus+eng')
+    config = r'--psm 6'
+    text = pytesseract.image_to_string(img, lang='rus+eng', config=config)
     return _fix_ocr_digits(text)
-
 
 # ==== Парсинг названий ====
 
@@ -572,6 +592,10 @@ async def _process_image_bytes(message: Message, img_bytes: bytes, state: FSMCon
     try:
         text_digits = await asyncio.to_thread(ocr_image, img_bytes)
     except Exception:
+        text_digits = ""
+
+    # Фолбэк: если цифровой проход пустой — ищем номера в полном тексте
+    if not text_digits.strip():
         text_digits = text_full
 
     if not text_digits.strip():
